@@ -63,7 +63,10 @@ def test_create_args_from_config_drops_unexpected_kwargs() -> None:
 
 
 @pytest.mark.asyncio
-async def test_create(monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture) -> None:
+@pytest.mark.parametrize("tool_calls", [None, []])
+async def test_create(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, tool_calls: list[Message.ToolCall] | None
+) -> None:
     model = "llama3.2"
     content_raw = "Hello world! This is a test response. Test response."
 
@@ -75,6 +78,7 @@ async def test_create(monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCapture
             message=Message(
                 role="assistant",
                 content=content_raw,
+                tool_calls=tool_calls,
             ),
             prompt_eval_count=10,
             eval_count=12,
@@ -204,6 +208,74 @@ async def test_create_tools(monkeypatch: pytest.MonkeyPatch) -> None:
     assert create_result.usage is not None
     assert create_result.usage.prompt_tokens == 10
     assert create_result.usage.completion_tokens == 12
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("content", ["complete patch", ""])
+async def test_create_stream_single_content_chunk(monkeypatch: pytest.MonkeyPatch, content: str) -> None:
+    async def mock_chat(*args: Any, **kwargs: Any) -> AsyncGenerator[ChatResponse, None]:
+        async def stream() -> AsyncGenerator[ChatResponse, None]:
+            yield ChatResponse(
+                model="llama3.2",
+                done=True,
+                done_reason="stop",
+                message=Message(role="assistant", content=content),
+                prompt_eval_count=10,
+                eval_count=7,
+            )
+
+        return stream()
+
+    monkeypatch.setattr(AsyncClient, "chat", mock_chat)
+    client = OllamaChatCompletionClient(model="llama3.2")
+    chunks = [chunk async for chunk in client.create_stream([UserMessage(content="code", source="user")])]
+
+    result = chunks[-1]
+    assert isinstance(result, CreateResult)
+    assert result.content == content
+    assert result.usage.completion_tokens == 7
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("streaming", [False, True])
+async def test_parallel_tool_call_ids_are_unique(monkeypatch: pytest.MonkeyPatch, streaming: bool) -> None:
+    calls = [
+        Message.ToolCall(function=Message.ToolCall.Function(name="check_code", arguments={"index": index}))
+        for index in range(2)
+    ]
+
+    async def mock_chat(*args: Any, **kwargs: Any) -> ChatResponse | AsyncGenerator[ChatResponse, None]:
+        if not kwargs["stream"]:
+            return ChatResponse(
+                model="llama3.2", done=True, message=Message(role="assistant", tool_calls=calls), eval_count=9
+            )
+
+        async def stream() -> AsyncGenerator[ChatResponse, None]:
+            for call in calls:
+                yield ChatResponse(model="llama3.2", done=False, message=Message(role="assistant", tool_calls=[call]))
+            yield ChatResponse(
+                model="llama3.2", done=True, done_reason="stop", message=Message(role="assistant"), eval_count=9
+            )
+
+        return stream()
+
+    monkeypatch.setattr(AsyncClient, "chat", mock_chat)
+    client = OllamaChatCompletionClient(model="llama3.2")
+    identifiers: list[str] = []
+    for _ in range(2):
+        messages = [UserMessage(content="Run both coding checks.", source="user")]
+        if streaming:
+            chunks = [chunk async for chunk in client.create_stream(messages)]
+            result = chunks[-1]
+            assert isinstance(result, CreateResult)
+        else:
+            result = await client.create(messages)
+        assert isinstance(result.content, list)
+        assert len(result.content) == 2
+        assert result.usage.completion_tokens == 9
+        identifiers.extend(call.id for call in result.content)
+
+    assert len(set(identifiers)) == 4
 
 
 @pytest.mark.asyncio

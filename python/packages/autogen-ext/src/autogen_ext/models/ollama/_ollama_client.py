@@ -510,6 +510,19 @@ class BaseOllamaChatCompletionClient(ChatCompletionClient):
     def get_create_args(self) -> Mapping[str, Any]:
         return self._create_args
 
+    def _convert_tool_calls(self, tool_calls: Sequence[Message.ToolCall]) -> List[FunctionCall]:
+        calls: List[FunctionCall] = []
+        for tool_call in tool_calls:
+            calls.append(
+                FunctionCall(
+                    id=str(self._tool_id),
+                    arguments=json.dumps(tool_call.function.arguments),
+                    name=normalize_name(tool_call.function.name),
+                )
+            )
+            self._tool_id += 1
+        return calls
+
     def _process_create_args(
         self,
         messages: Sequence[LLMMessage],
@@ -672,20 +685,12 @@ class BaseOllamaChatCompletionClient(ChatCompletionClient):
         # We don't rely on choice.finish_reason as it is not always accurate, depending on the API used.
         content: Union[str, List[FunctionCall]]
         thought: Optional[str] = None
-        if result.message.tool_calls is not None:
+        if result.message.tool_calls:
             if result.message.content is not None and result.message.content != "":
                 thought = result.message.content
             # NOTE: If OAI response type changes, this will need to be updated
-            content = [
-                FunctionCall(
-                    id=str(self._tool_id),
-                    arguments=json.dumps(x.function.arguments),
-                    name=normalize_name(x.function.name),
-                )
-                for x in result.message.tool_calls
-            ]
+            content = self._convert_tool_calls(result.message.tool_calls)
             finish_reason = "tool_calls"
-            self._tool_id += 1
         else:
             finish_reason = result.done_reason or ""
             content = result.message.content or ""
@@ -784,16 +789,7 @@ class BaseOllamaChatCompletionClient(ChatCompletionClient):
 
                 # Get tool calls
                 if chunk.message.tool_calls is not None:
-                    full_tool_calls.extend(
-                        [
-                            FunctionCall(
-                                id=str(self._tool_id),
-                                arguments=json.dumps(x.function.arguments),
-                                name=normalize_name(x.function.name),
-                            )
-                            for x in chunk.message.tool_calls
-                        ]
-                    )
+                    full_tool_calls.extend(self._convert_tool_calls(chunk.message.tool_calls))
 
                 # TODO: logprobs currently unsupported in ollama.
                 # See: https://github.com/ollama/ollama/issues/2415
@@ -819,22 +815,13 @@ class BaseOllamaChatCompletionClient(ChatCompletionClient):
         content: Union[str, List[FunctionCall]]
         thought: Optional[str] = None
 
-        if len(content_chunks) > 0 and len(full_tool_calls) > 0:
+        if full_tool_calls:
             content = full_tool_calls
-            thought = "".join(content_chunks)
-            if chunk and chunk.eval_count:
-                completion_tokens = chunk.eval_count
-            else:
-                completion_tokens = 0
-        elif len(content_chunks) > 1:
-            content = "".join(content_chunks)
-            if chunk and chunk.eval_count:
-                completion_tokens = chunk.eval_count
-            else:
-                completion_tokens = 0
+            if content_chunks:
+                thought = "".join(content_chunks)
         else:
-            completion_tokens = 0
-            content = full_tool_calls
+            content = "".join(content_chunks)
+        completion_tokens = chunk.eval_count if chunk and chunk.eval_count is not None else 0
 
         usage = RequestUsage(
             prompt_tokens=prompt_tokens,
@@ -904,6 +891,9 @@ class OllamaChatCompletionClient(BaseOllamaChatCompletionClient, Component[BaseO
         model_info (optional, ModelInfo): The capabilities of the model. **Required if the model is not listed in the ollama model info.**
 
     Note:
+        Streaming responses preserve text even when it arrives in a single chunk.
+        Tool calls receive distinct IDs across streamed chunks and requests.
+
         Only models with 200k+ downloads (as of Jan 21, 2025), + phi4, deepseek-r1 have pre-defined model infos. See `this file <https://github.com/microsoft/autogen/blob/main/python/packages/autogen-ext/src/autogen_ext/models/ollama/_model_info.py>`__ for the full list. An entry for one model encompases all parameter variants of that model.
 
     To use this client, you must install the `ollama` extension:
